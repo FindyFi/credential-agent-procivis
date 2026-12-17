@@ -31,17 +31,21 @@
   "type": "module",
   "exports": "./index.js",
   "bin": {
+    "publish-entity-configurations": "scripts/publish-entity-configurations.js",
     "upgrade-credential-schema": "scripts/upgrade-schema.js"
   },
   "engines": {
     "node": ">=22"
   },
   "files": [
+    "entity-configurations.example.json",
     "index.js",
+    "scripts/publish-entity-configurations.js",
     "scripts/upgrade-schema.js"
   ],
   "scripts": {
     "prepublishOnly": "node -e \"import('./index.js').then((m) => process.exit(m.Agent ? 0 : 1))\"",
+    "test": "node --test test/entity-configurations.test.js",
     "test:live": "node --env-file=.env test/live.js"
   }
 }

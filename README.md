@@ -67,7 +67,37 @@ It converts `formats[].schemaId` to `formats[].ecosystemSchemaId`, and `requires
 
 Later credential schema changes will be added to the same command.
 
+## OpenID Federation
+
+One Core doesn't publish OpenID Federation Entity Configurations. The `publish-entity-configurations` command creates and signs them for issuers whose `/.well-known/openid-federation` is served from an S3 bucket, for example through a CloudFront path. It needs the [AWS CLI](https://aws.amazon.com/cli/) for uploading, but no access to the One Core API.
+
+For each issuer, it:
+
+- fetches the credential issuer and authorization server metadata that One Core publishes;
+- finds the keys that sign the credentials in the issuer's `did:web` document, and puts them in both `vc_issuer.jwks` and `openid_credential_issuer.jwks`;
+- signs the Entity Configuration with the issuer's own federation key;
+- checks that the superiors in `authority_hints` already have that key in their statements, and refuses to upload otherwise, since the Trust Chain would break.
+
+Copy `entity-configurations.example.json` to `entity-configurations.json`, fill it in, and run:
+
+```sh
+npx publish-entity-configurations entity-configurations.json --create-keys   # creates the missing keys, and shows the public keys
+# give the public keys to the Trust Anchor
+npx publish-entity-configurations entity-configurations.json                 # shows what would change
+npx publish-entity-configurations entity-configurations.json --upload
+```
+
+Then run it with `--upload` daily, so that changes in One Core are picked up and the Entity Configurations don't expire. It exits with 1 if any issuer failed.
+
+- **`key_file`** holds a private key, readable only by its owner. Relative paths start from the configuration file's directory. Back the keys up: to replace a lost key, the Trust Anchor has to change its statement. Use a separate key for each issuer.
+- **`lifetime_hours`** (default 168, a week) is how long an Entity Configuration is valid. Keep it at several times the interval between runs, so that a failed run can be fixed in time.
+- **`signing_did`** sets the DID that signs the credentials. Without it, the command uses the DID that signs the `signed_metadata` of the authorization server metadata. Before the first upload, check that it is the one in the `kid` of an issued credential.
+- **AWS permissions:** `s3:PutObject` on the `/.well-known/openid-federation` objects of the issuers is enough.
+
 ## Testing
+
+`npm test` tests `publish-entity-configurations` without network access.
+
 
 `test/live.js` runs every method against a live One Core instance. It creates test objects named `compat-test-*` in the given organisation and deletes them at the end, except one key per run, as keys cannot be deleted. Put the settings in `.env` (required; it is git-ignored):
 
@@ -84,6 +114,10 @@ npm run test:live
 ```
 
 ## Changelog
+
+### Unreleased
+
+- The new `publish-entity-configurations` command publishes OpenID Federation Entity Configurations for One Core issuers; see [OpenID Federation](#openid-federation).
 
 ### 0.1.0 (2026-11-16)
 

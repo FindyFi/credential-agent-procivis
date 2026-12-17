@@ -1,0 +1,297 @@
+#!/usr/bin/env node
+// Creates OpenID Federation Entity Configurations for credential issuers that run on Procivis One
+// Core, which doesn't support OpenID Federation itself, and uploads them to the S3 bucket that serves
+// <issuer>/.well-known/openid-federation. See "OpenID Federation" in README.md.
+//
+//   publish-entity-configurations config.json                 shows what would change
+//   publish-entity-configurations config.json --create-keys   creates the missing federation keys
+//   publish-entity-configurations config.json --upload        uploads the new Entity Configurations
+//
+// Uses only public data of the issuers, so it needs no access to the One Core API.
+
+import { execFile } from "node:child_process";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+
+const TIMEOUT = 30000; // ms per request
+const DEFAULT_LIFETIME_HOURS = 7 * 24;
+const CONTENT_TYPE = "application/entity-statement+jwt";
+const WELL_KNOWN = "/.well-known/openid-federation";
+
+/* JWTs and keys */
+
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+const decode = (part) => JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+const payloadOf = (jwt) => decode(jwt.split(".")[1]);
+
+const sameKey = (a, b) => ["kty", "crv", "x", "y", "n", "e"].every((member) => a?.[member] === b?.[member]);
+
+export function verifyJwt(jwt, jwk) {
+  const [header, payload, signature] = jwt.split(".");
+  const algorithms = { ES256: "sha256", ES384: "sha384", EdDSA: null };
+  const { alg } = decode(header);
+  if (!Object.hasOwn(algorithms, alg)) {
+    throw new Error(`unsupported alg ${alg}`);
+  }
+  const key = { key: createPublicKey({ key: jwk, format: "jwk" }), dsaEncoding: "ieee-p1363" };
+  return verify(algorithms[alg], Buffer.from(`${header}.${payload}`), key, Buffer.from(signature, "base64url"));
+}
+
+// The private JWK of a new Federation Entity Key. Its kid is the JWK thumbprint (RFC 7638).
+export function createFederationKey() {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const { kty, crv, x, y, d } = privateKey.export({ format: "jwk" });
+  const kid = createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url");
+  return { kty, crv, x, y, d, kid, alg: "ES256", use: "sig" };
+}
+
+export const publicJwk = ({ d, ...jwk }) => jwk;
+
+function signEntityConfiguration(payload, jwk) {
+  const input = `${encode({ typ: "entity-statement+jwt", alg: "ES256", kid: jwk.kid })}.${encode(payload)}`;
+  const key = { key: createPrivateKey({ key: jwk, format: "jwk" }), dsaEncoding: "ieee-p1363" };
+  return `${input}.${sign("sha256", Buffer.from(input), key).toString("base64url")}`;
+}
+
+/* What the issuer publishes */
+
+// Returns null if there is nothing at the URL
+async function get(url) {
+  const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT), cache: "no-store" });
+  if (resp.status === 404) {
+    await resp.body?.cancel();
+    return null;
+  }
+  if (!resp.ok) {
+    throw new Error(`${url} returned ${resp.status}`);
+  }
+  return (await resp.text()).trim();
+}
+
+async function getWellKnown(identifier, name) {
+  const { origin, pathname } = new URL(identifier);
+  const text = await get(`${origin}/.well-known/${name}${pathname.replace(/\/$/, "")}`);
+  return text === null ? null : JSON.parse(text);
+}
+
+export function didWebUrl(did) {
+  const match = /^did:web:([^:#?/]+)((?::[^:#?/]+)*)$/.exec(did);
+  if (!match) {
+    throw new Error(`not a did:web: ${did}`);
+  }
+  const path = match[2].split(":").slice(1).map(decodeURIComponent).join("/");
+  return `https://${decodeURIComponent(match[1])}/${path || ".well-known"}/did.json`;
+}
+
+// The keys the DID uses to sign credentials. The kid is the full DID URL, as in the credentials.
+async function credentialKeys(did) {
+  const text = await get(didWebUrl(did));
+  if (text === null) {
+    throw new Error(`no DID document for ${did}`);
+  }
+  const document = JSON.parse(text);
+  if (document.id !== did) {
+    throw new Error(`the DID document of ${did} is about ${document.id}`);
+  }
+  const absolute = (id) => (id.startsWith("#") ? did + id : id);
+  const methods = new Map((document.verificationMethod || []).map((method) => [absolute(method.id), method]));
+  const keys = (document.assertionMethod || []).map((entry) => {
+    const method = typeof entry === "string" ? methods.get(absolute(entry)) : entry;
+    if (!method?.publicKeyJwk) {
+      throw new Error(`${did} has an assertionMethod without a publicKeyJwk`);
+    }
+    const { d, ...jwk } = method.publicKeyJwk;
+    return { ...jwk, kid: absolute(method.id), use: "sig", ...(!jwk.alg && jwk.crv === "P-256" && { alg: "ES256" }) };
+  });
+  if (!keys.length) {
+    throw new Error(`${did} has no assertionMethod keys`);
+  }
+  return keys;
+}
+
+// The DID that signs the issuer's authorization server metadata. This is expected to
+// be the DID that signs the credentials too; set signing_did in the configuration if it isn't.
+async function didOfSignedMetadata(identifier, signedMetadata) {
+  if (!signedMetadata) {
+    throw new Error("the issuer has no signed_metadata that tells its DID: set signing_did in the configuration");
+  }
+  const { kid } = decode(signedMetadata.split(".")[0]);
+  const did = String(kid).split("#")[0];
+  const key = (await credentialKeys(did)).find((candidate) => candidate.kid === kid);
+  if (!key || !verifyJwt(signedMetadata, key) || payloadOf(signedMetadata).iss !== identifier) {
+    throw new Error("the issuer's signed_metadata is not valid");
+  }
+  return did;
+}
+
+/* The Entity Configuration */
+
+export async function buildEntityConfiguration(issuer, { authority_hints, lifetime_hours = DEFAULT_LIFETIME_HOURS }, jwk) {
+  const { identifier } = issuer;
+  const issuerMetadata = await getWellKnown(identifier, "openid-credential-issuer");
+  if (issuerMetadata?.credential_issuer !== identifier) {
+    throw new Error(`the issuer metadata is about ${issuerMetadata?.credential_issuer ?? "nothing"}`);
+  }
+  const serverMetadata = await getWellKnown(identifier, "oauth-authorization-server");
+  const did = issuer.signing_did || await didOfSignedMetadata(identifier, serverMetadata?.signed_metadata);
+  const jwks = { keys: await credentialKeys(did) };
+
+  // signed_metadata only repeats the metadata, which this Entity Configuration signs
+  const withoutSigned = ({ signed_metadata, ...metadata }) => metadata;
+  const metadata = {
+    federation_entity: issuer.federation_entity,
+    // DIIP looks for the credential signing keys in vc_issuer, and OpenID Federation for Wallet
+    // Architectures in openid_credential_issuer
+    openid_credential_issuer: { ...withoutSigned(issuerMetadata), jwks },
+    vc_issuer: { jwks },
+  };
+  if (serverMetadata?.issuer === identifier) {
+    metadata.oauth_authorization_server = withoutSigned(serverMetadata);
+  }
+  const iat = Math.floor(Date.now() / 1000);
+  const payload = {
+    iss: identifier,
+    sub: identifier,
+    iat,
+    exp: iat + Math.round(lifetime_hours * 3600),
+    jwks: { keys: [publicJwk(jwk)] },
+    authority_hints,
+    metadata,
+  };
+  const jwt = signEntityConfiguration(payload, jwk);
+  if (!verifyJwt(jwt, publicJwk(jwk))) {
+    throw new Error("the new Entity Configuration has an invalid signature: is the key file intact?");
+  }
+  return jwt;
+}
+
+// Whether the superior's statement about the issuer has this key. Without it, the Trust Chain doesn't work.
+export async function superiorHasKey(superior, identifier, jwk) {
+  const config = await get(superior.replace(/\/$/, "") + WELL_KNOWN);
+  const endpoint = config && payloadOf(config).metadata?.federation_entity?.federation_fetch_endpoint;
+  if (!endpoint) {
+    throw new Error(`${superior} has no federation_fetch_endpoint`);
+  }
+  const url = new URL(endpoint);
+  url.searchParams.set("sub", identifier);
+  const statement = await get(url.href);
+  const keys = statement ? payloadOf(statement).jwks?.keys || [] : [];
+  return keys.some((key) => key.kid === jwk.kid && sameKey(key, jwk));
+}
+
+// Names of what differs between two payloads, down to the metadata parameters. iat and exp always do.
+export function differences(before, after) {
+  const names = [];
+  const compare = (a, b, path, depth) => {
+    for (const name of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      if (isDeepStrictEqual(a[name], b[name]) || (!path && ["iat", "exp"].includes(name))) continue;
+      const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
+      if (depth && isObject(a[name]) && isObject(b[name])) compare(a[name], b[name], `${path}${name}.`, depth - 1);
+      else names.push(path + name);
+    }
+  };
+  compare(before, after, "", 2);
+  return names;
+}
+
+/* Uploading */
+
+export function s3Uri(bucket, identifier) {
+  return `s3://${bucket}${new URL(identifier).pathname.replace(/\/$/, "")}${WELL_KNOWN}`;
+}
+
+// With the AWS CLI, which finds its credentials as usual
+function uploadToS3(uri, jwt) {
+  const args = ["s3", "cp", "-", uri, "--content-type", CONTENT_TYPE, "--cache-control", "max-age=300"];
+  return new Promise((done, fail) => {
+    const child = execFile("aws", args, { timeout: TIMEOUT }, (error, stdout, stderr) => {
+      if (!error) done();
+      else fail(new Error(error.code === "ENOENT" ? "the AWS CLI (aws) is not installed" : `upload failed: ${stderr.trim() || error.message}`));
+    });
+    child.stdin.on("error", () => {}); // reported by the callback above
+    child.stdin.end(jwt);
+  });
+}
+
+/* The command */
+
+function checkConfig(config) {
+  const { authority_hints, bucket, issuers, lifetime_hours = DEFAULT_LIFETIME_HOURS } = config;
+  if (!Array.isArray(authority_hints) || !authority_hints.length) throw new Error("authority_hints must list the superiors");
+  if (!Array.isArray(issuers) || !issuers.length) throw new Error("issuers must list the issuers");
+  if (bucket !== undefined && !/^[a-z0-9][a-z0-9.-]+$/.test(bucket)) throw new Error("bucket must be the name of an S3 bucket");
+  if (!(lifetime_hours > 0)) throw new Error("lifetime_hours must be a positive number");
+  for (const { identifier, key_file, federation_entity } of issuers) {
+    if (!URL.canParse(identifier) || new URL(identifier).protocol !== "https:") throw new Error(`identifier must be an https URL: ${identifier}`);
+    if (!key_file) throw new Error(`${identifier} needs a key_file`);
+    if (!federation_entity?.display_name) throw new Error(`${identifier} needs a federation_entity with a display_name`);
+  }
+}
+
+// Returns whether everything succeeded. One failing issuer doesn't stop the others.
+export async function run(configFile, { createKeys = false, upload = false, uploader = uploadToS3, log = console.log } = {}) {
+  const config = JSON.parse(readFileSync(configFile, "utf8"));
+  checkConfig(config);
+  if (upload && !config.bucket) throw new Error("bucket is needed for uploading");
+  let ok = true;
+  for (const issuer of config.issuers) {
+    const { identifier } = issuer;
+    log(identifier);
+    try {
+      const keyFile = resolve(dirname(configFile), issuer.key_file);
+      if (createKeys && !existsSync(keyFile)) {
+        mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 });
+        writeFileSync(keyFile, JSON.stringify(createFederationKey(), null, 2) + "\n", { mode: 0o600, flag: "wx" });
+        log(`  created ${keyFile}`);
+      }
+      if (!existsSync(keyFile)) throw new Error(`${keyFile} doesn't exist: create it with --create-keys`);
+      const jwk = JSON.parse(readFileSync(keyFile, "utf8"));
+      if (createKeys) {
+        log(`  public key for the superior's statement:\n  ${JSON.stringify(publicJwk(jwk))}`);
+        continue;
+      }
+
+      const jwt = await buildEntityConfiguration(issuer, config, jwk);
+      const url = identifier.replace(/\/$/, "") + WELL_KNOWN;
+      const served = await get(url);
+      const changes = served ? differences(payloadOf(served), payloadOf(jwt)) : ["everything: none is served now"];
+      log(`  changes: ${changes.join(", ") || "only iat and exp"}`);
+      const missing = [];
+      for (const superior of config.authority_hints) {
+        if (!await superiorHasKey(superior, identifier, jwk)) missing.push(superior);
+      }
+      if (missing.length) {
+        throw new Error(`not in the statement of ${missing.join(", ")}: key ${jwk.kid}. Add it there first, or the Trust Chain breaks`);
+      }
+      if (!upload) continue;
+      const uri = s3Uri(config.bucket, identifier);
+      await uploader(uri, jwt);
+      log(`  uploaded to ${uri}, valid until ${new Date(payloadOf(jwt).exp * 1000).toISOString()}`);
+      if (await get(url) !== jwt) log(`  note: ${url} doesn't serve it yet; a cache may keep the old one for a while`);
+    } catch (error) {
+      ok = false;
+      log(`  FAILED: ${error.message}`);
+    }
+  }
+  if (!upload && !createKeys) log("Nothing was uploaded; use --upload to do it");
+  return ok;
+}
+
+// realpath: npm runs the command through a link in node_modules/.bin
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const usage = "Usage: publish-entity-configurations <config.json> [--create-keys | --upload]";
+  try {
+    const { values, positionals } = parseArgs({
+      allowPositionals: true,
+      options: { "create-keys": { type: "boolean" }, upload: { type: "boolean" } },
+    });
+    if (positionals.length !== 1 || (values["create-keys"] && values.upload)) throw new Error(usage);
+    if (!await run(positionals[0], { createKeys: values["create-keys"], upload: values.upload })) process.exitCode = 1;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

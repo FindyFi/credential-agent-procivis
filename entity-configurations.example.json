@@ -1,0 +1,17 @@
+{
+  "authority_hints": ["https://trust-anchor.example.com"],
+  "bucket": "my-bucket",
+  "lifetime_hours": 168,
+  "issuers": [
+    {
+      "identifier": "https://one-core.example.com/ssi/openid4vci/final-1.0/OPENID4VCI_FINAL1/ISSUER_ID/SCHEMA_ID",
+      "key_file": "federation-keys/issuer.json",
+      "federation_entity": {
+        "display_name": "Example Issuer",
+        "organization_name": "Example Ltd",
+        "organization_uri": "https://example.com",
+        "contacts": ["support@example.com"]
+      }
+    }
+  ]
+}

@@ -129,7 +129,8 @@ async function didOfSignedMetadata(identifier, signedMetadata) {
 
 /* The Entity Configuration */
 
-export async function buildEntityConfiguration(issuer, { authority_hints, lifetime_hours = DEFAULT_LIFETIME_HOURS }, jwk) {
+// Signed with jwk. nextJwk, if any, is only announced, so that the superiors can add it to their statements.
+export async function buildEntityConfiguration(issuer, { authority_hints, lifetime_hours = DEFAULT_LIFETIME_HOURS }, jwk, nextJwk) {
   const { identifier } = issuer;
   const issuerMetadata = await getWellKnown(identifier, "openid-credential-issuer");
   if (issuerMetadata?.credential_issuer !== identifier) {
@@ -157,7 +158,7 @@ export async function buildEntityConfiguration(issuer, { authority_hints, lifeti
     sub: identifier,
     iat,
     exp: iat + Math.round(lifetime_hours * 3600),
-    jwks: { keys: [publicJwk(jwk)] },
+    jwks: { keys: [jwk, nextJwk].filter(Boolean).map(publicJwk) },
     authority_hints,
     metadata,
   };
@@ -168,8 +169,8 @@ export async function buildEntityConfiguration(issuer, { authority_hints, lifeti
   return jwt;
 }
 
-// Whether the superior's statement about the issuer has this key. Without it, the Trust Chain doesn't work.
-export async function superiorHasKey(superior, identifier, jwk) {
+// The keys in the superior's statement about the issuer, or null if it has no statement about it
+export async function statementKeys(superior, identifier) {
   const config = await get(superior.replace(/\/$/, "") + WELL_KNOWN);
   const endpoint = config && payloadOf(config).metadata?.federation_entity?.federation_fetch_endpoint;
   if (!endpoint) {
@@ -178,9 +179,10 @@ export async function superiorHasKey(superior, identifier, jwk) {
   const url = new URL(endpoint);
   url.searchParams.set("sub", identifier);
   const statement = await get(url.href);
-  const keys = statement ? payloadOf(statement).jwks?.keys || [] : [];
-  return keys.some((key) => key.kid === jwk.kid && sameKey(key, jwk));
+  return statement === null ? null : payloadOf(statement).jwks?.keys || [];
 }
+
+const includesKey = (keys, jwk) => keys.some((key) => key.kid === jwk.kid && sameKey(key, jwk));
 
 // Names of what differs between two payloads, down to the metadata parameters. iat and exp always do.
 export function differences(before, after) {
@@ -199,8 +201,10 @@ export function differences(before, after) {
 
 /* Uploading */
 
-export function s3Uri(bucket, identifier) {
-  return `s3://${bucket}${new URL(identifier).pathname.replace(/\/$/, "")}${WELL_KNOWN}`;
+// The prefix and suffix are for servers that map the URL path to a different object key
+export function s3Uri({ bucket, key_prefix = "", key_suffix = "" }, identifier) {
+  const prefix = key_prefix && `/${key_prefix}`;
+  return `s3://${bucket}${prefix}${new URL(identifier).pathname.replace(/\/$/, "")}${WELL_KNOWN}${key_suffix}`;
 }
 
 // With the AWS CLI, which finds its credentials as usual
@@ -219,14 +223,17 @@ function uploadToS3(uri, jwt) {
 /* The command */
 
 function checkConfig(config) {
-  const { authority_hints, bucket, issuers, lifetime_hours = DEFAULT_LIFETIME_HOURS } = config;
+  const { authority_hints, bucket, key_prefix = "", key_suffix = "", issuers, lifetime_hours = DEFAULT_LIFETIME_HOURS } = config;
   if (!Array.isArray(authority_hints) || !authority_hints.length) throw new Error("authority_hints must list the superiors");
   if (!Array.isArray(issuers) || !issuers.length) throw new Error("issuers must list the issuers");
   if (bucket !== undefined && !/^[a-z0-9][a-z0-9.-]+$/.test(bucket)) throw new Error("bucket must be the name of an S3 bucket");
+  if (typeof key_prefix !== "string" || /^\/|\/$/.test(key_prefix)) throw new Error("key_prefix must be a string that doesn't start or end with a slash");
+  if (typeof key_suffix !== "string") throw new Error("key_suffix must be a string");
   if (!(lifetime_hours > 0)) throw new Error("lifetime_hours must be a positive number");
-  for (const { identifier, key_file, federation_entity } of issuers) {
+  for (const { identifier, key_file, next_key_file, federation_entity } of issuers) {
     if (!URL.canParse(identifier) || new URL(identifier).protocol !== "https:") throw new Error(`identifier must be an https URL: ${identifier}`);
     if (!key_file) throw new Error(`${identifier} needs a key_file`);
+    if (next_key_file === key_file) throw new Error(`${identifier} has the same key_file and next_key_file`);
     if (!federation_entity?.display_name) throw new Error(`${identifier} needs a federation_entity with a display_name`);
   }
 }
@@ -241,33 +248,44 @@ export async function run(configFile, { createKeys = false, upload = false, uplo
     const { identifier } = issuer;
     log(identifier);
     try {
-      const keyFile = resolve(dirname(configFile), issuer.key_file);
-      if (createKeys && !existsSync(keyFile)) {
-        mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 });
-        writeFileSync(keyFile, JSON.stringify(createFederationKey(), null, 2) + "\n", { mode: 0o600, flag: "wx" });
-        log(`  created ${keyFile}`);
-      }
-      if (!existsSync(keyFile)) throw new Error(`${keyFile} doesn't exist: create it with --create-keys`);
-      const jwk = JSON.parse(readFileSync(keyFile, "utf8"));
+      const [jwk, nextJwk] = [issuer.key_file, issuer.next_key_file].filter(Boolean).map((file) => {
+        const keyFile = resolve(dirname(configFile), file);
+        if (createKeys && !existsSync(keyFile)) {
+          mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 });
+          writeFileSync(keyFile, JSON.stringify(createFederationKey(), null, 2) + "\n", { mode: 0o600, flag: "wx" });
+          log(`  created ${keyFile}`);
+        }
+        if (!existsSync(keyFile)) throw new Error(`${keyFile} doesn't exist: create it with --create-keys`);
+        return JSON.parse(readFileSync(keyFile, "utf8"));
+      });
       if (createKeys) {
         log(`  public key for the superior's statement:\n  ${JSON.stringify(publicJwk(jwk))}`);
+        if (nextJwk) log(`  next public key:\n  ${JSON.stringify(publicJwk(nextJwk))}`);
         continue;
       }
 
-      const jwt = await buildEntityConfiguration(issuer, config, jwk);
+      const jwt = await buildEntityConfiguration(issuer, config, jwk, nextJwk);
       const url = identifier.replace(/\/$/, "") + WELL_KNOWN;
       const served = await get(url);
       const changes = served ? differences(payloadOf(served), payloadOf(jwt)) : ["everything: none is served now"];
       log(`  changes: ${changes.join(", ") || "only iat and exp"}`);
       const missing = [];
       for (const superior of config.authority_hints) {
-        if (!await superiorHasKey(superior, identifier, jwk)) missing.push(superior);
+        const keys = await statementKeys(superior, identifier);
+        if (!keys) {
+          // A new issuer: there is no Trust Chain to break, and the superior can make its statement from this
+          log(`  note: ${superior} has no statement about this issuer, so there is no Trust Chain until it adds one with key ${jwk.kid}`);
+        } else if (!includesKey(keys, jwk)) {
+          missing.push(superior);
+        } else if (nextJwk) {
+          log(`  next key ${nextJwk.kid} is ${includesKey(keys, nextJwk) ? "" : "not yet "}in the statement of ${superior}`);
+        }
       }
       if (missing.length) {
         throw new Error(`not in the statement of ${missing.join(", ")}: key ${jwk.kid}. Add it there first, or the Trust Chain breaks`);
       }
       if (!upload) continue;
-      const uri = s3Uri(config.bucket, identifier);
+      const uri = s3Uri(config, identifier);
       await uploader(uri, jwt);
       log(`  uploaded to ${uri}, valid until ${new Date(payloadOf(jwt).exp * 1000).toISOString()}`);
       if (await get(url) !== jwt) log(`  note: ${url} doesn't serve it yet; a cache may keep the old one for a while`);

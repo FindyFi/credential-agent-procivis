@@ -76,23 +76,35 @@ For each issuer, it:
 - fetches the credential issuer and authorization server metadata that One Core publishes;
 - finds the keys that sign the credentials in the issuer's `did:web` document, and puts them in both `vc_issuer.jwks` and `openid_credential_issuer.jwks`;
 - signs the Entity Configuration with the issuer's own federation key;
-- checks that the superiors in `authority_hints` already have that key in their statements, and refuses to upload otherwise, since the Trust Chain would break.
+- checks the statements of the superiors in `authority_hints`, and refuses to upload if one of them has a statement about the issuer without that key, since the Trust Chain would break. If a superior has no statement yet, it uploads and tells so.
 
 Copy `entity-configurations.example.json` to `entity-configurations.json`, fill it in, and run:
 
 ```sh
 npx publish-entity-configurations entity-configurations.json --create-keys   # creates the missing keys, and shows the public keys
-# give the public keys to the Trust Anchor
 npx publish-entity-configurations entity-configurations.json                 # shows what would change
 npx publish-entity-configurations entity-configurations.json --upload
 ```
 
-Then run it with `--upload` daily, so that changes in One Core are picked up and the Entity Configurations don't expire. It exits with 1 if any issuer failed.
+For a new issuer, the superior can then create its Subordinate Statement from the published Entity Configuration. It should check that the `jwks` has the public key that `--create-keys` showed, since nothing else proves yet that the key is genuine.
 
-- **`key_file`** holds a private key, readable only by its owner. Relative paths start from the configuration file's directory. Back the keys up: to replace a lost key, the Trust Anchor has to change its statement. Use a separate key for each issuer.
+After that, run it with `--upload` daily, so that changes in One Core are picked up and the Entity Configurations don't expire. It exits with 1 if any issuer failed.
+
+- **`key_file`** holds a private key, readable only by its owner. Relative paths start from the configuration file's directory. Back the keys up: a lost key can't announce its replacement, so the Trust Chain breaks until both the superior's statement and the Entity Configuration have the new key. Use a separate key for each issuer.
+- **`next_key_file`** is for replacing the key; see [Replacing a federation key](#replacing-a-federation-key).
+- **`key_prefix`** and **`key_suffix`** (default empty) are for servers that map the URL path to a different object key. The object key is `<key_prefix>/<path of the issuer identifier>/.well-known/openid-federation<key_suffix>`. For example, `"procivis"` and `".jwt"` give `procivis/ssi/…/.well-known/openid-federation.jwt`. Write the prefix without slashes at its ends.
 - **`lifetime_hours`** (default 168, a week) is how long an Entity Configuration is valid. Keep it at several times the interval between runs, so that a failed run can be fixed in time.
 - **`signing_did`** sets the DID that signs the credentials. Without it, the command uses the DID that signs the `signed_metadata` of the authorization server metadata. Before the first upload, check that it is the one in the `kid` of an issued credential.
-- **AWS permissions:** `s3:PutObject` on the `/.well-known/openid-federation` objects of the issuers is enough.
+- **AWS permissions:** `s3:PutObject` on the issuers' `/.well-known/openid-federation` objects (with the `key_prefix` and `key_suffix`, if set) is enough.
+
+### Replacing a federation key
+
+The Trust Chain stays valid when the key that signs the Entity Configuration is always in the superior's statement:
+
+1. Set `next_key_file` to a new file, and run the command with `--create-keys` and then with `--upload`. The Entity Configuration now has both keys, but `key_file` still signs it. This proves to the superior that the new key is genuine.
+2. The superior updates its statement to have both keys. The command tells when the next key is there.
+3. Wait until the superior's earlier statements, which have only the old key, have expired. Then set `key_file` to the new file, remove `next_key_file`, and run the command with `--upload`. The Entity Configuration now has only the new key, which signs it.
+4. Wait until the Entity Configurations signed with the old key have expired (`lifetime_hours`). Then the superior removes the old key from its statement.
 
 ## Testing
 

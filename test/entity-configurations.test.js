@@ -25,7 +25,7 @@ const { kty, crv, x, y } = credentialKey;
 const realFetch = globalThis.fetch;
 let web, dir, configFile, uploads, output;
 
-const readKey = () => JSON.parse(readFileSync(join(dir, "keys", "issuer.json"), "utf8"));
+const readKey = (name = "issuer") => JSON.parse(readFileSync(join(dir, "keys", `${name}.json`), "utf8"));
 const setStatementKeys = (...keys) => web.set(`${TA}/fetch?sub=${encodeURIComponent(ID)}`, jwtOf({ jwks: { keys } }, taKey));
 const start = (options) => run(configFile, {
   log: (line) => output.push(line),
@@ -113,9 +113,57 @@ test("refuses to break the Trust Chain", async () => {
   setStatementKeys(publicJwk(createFederationKey()));
   assert.equal(await start({ upload: true }), false);
   assert.match(output.join("\n"), /FAILED: not in the statement of https:\/\/ta\.example/);
-  web.delete(`${TA}/fetch?sub=${encodeURIComponent(ID)}`);
+  setStatementKeys();
+  assert.equal(await start({ upload: true }), false);
+  web.delete(`${TA}/.well-known/openid-federation`);
   assert.equal(await start({ upload: true }), false);
   assert.deepEqual(uploads, []);
+});
+
+test("uploads a new issuer's Entity Configuration before the superior has a statement", async () => {
+  web.delete(`${TA}/fetch?sub=${encodeURIComponent(ID)}`);
+  assert.equal(await start({ upload: true }), true, output.join("\n"));
+  assert.equal(uploads.length, 1);
+  assert.match(output.join("\n"), /note: https:\/\/ta\.example has no statement about this issuer/);
+});
+
+test("doesn't take a failing superior for one without a statement", async () => {
+  const fetchFromWeb = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url).startsWith(`${TA}/fetch`) ? new Response("", { status: 500 }) : fetchFromWeb(url));
+  try {
+    assert.equal(await start({ upload: true }), false);
+  } finally {
+    globalThis.fetch = fetchFromWeb;
+  }
+  assert.match(output.join("\n"), /FAILED: .* returned 500/);
+  assert.deepEqual(uploads, []);
+});
+
+test("rolls the key over without breaking the Trust Chain", async () => {
+  const oldKey = readKey();
+  const jwksOf = (jwt) => payloadOf(jwt).jwks.keys;
+
+  // The old key signs, and the new one is announced
+  writeConfig({}, { next_key_file: "keys/next.json" });
+  assert.equal(await start({ createKeys: true }), true);
+  const newKey = readKey("next");
+  assert.deepEqual(readKey(), oldKey);
+  assert.ok(!output.join("\n").includes(newKey.d));
+  assert.equal(await start({ upload: true }), true, output.join("\n"));
+  assert.deepEqual(jwksOf(uploads[0][1]), [publicJwk(oldKey), publicJwk(newKey)]);
+  assert.ok(verifyJwt(uploads[0][1], publicJwk(oldKey)));
+  assert.match(output.join("\n"), /next key \S+ is not yet in the statement/);
+
+  // Switching too early is refused
+  writeConfig({}, { key_file: "keys/next.json" });
+  assert.equal(await start({ upload: true }), false);
+  assert.equal(uploads.length, 1);
+
+  // After the superior has added the new key, it signs alone
+  setStatementKeys(publicJwk(oldKey), publicJwk(newKey));
+  assert.equal(await start({ upload: true }), true, output.join("\n"));
+  assert.deepEqual(jwksOf(uploads[1][1]), [publicJwk(newKey)]);
+  assert.ok(verifyJwt(uploads[1][1], publicJwk(newKey)));
 });
 
 test("refuses issuer data it can't trust", async () => {
@@ -149,6 +197,12 @@ test("checks the configuration", async () => {
   await assert.rejects(start(), /authority_hints/);
   writeConfig({ bucket: undefined });
   await assert.rejects(start({ upload: true }), /bucket/);
+  for (const key_prefix of ["/procivis", "procivis/"]) {
+    writeConfig({ key_prefix });
+    await assert.rejects(start({ upload: true }), /key_prefix/);
+  }
+  writeConfig({}, { next_key_file: "keys/issuer.json" });
+  await assert.rejects(start(), /same key_file/);
   writeConfig({}, { federation_entity: {} });
   await assert.rejects(start(), /display_name/);
 });
@@ -157,6 +211,10 @@ test("helpers", () => {
   assert.equal(didWebUrl("did:web:example.com"), "https://example.com/.well-known/did.json");
   assert.equal(didWebUrl("did:web:example.com%3A8443:a"), "https://example.com:8443/a/did.json");
   assert.throws(() => didWebUrl("did:key:z6"));
-  assert.equal(s3Uri("b", "https://a.example/"), "s3://b/.well-known/openid-federation");
+  assert.equal(s3Uri({ bucket: "b" }, "https://a.example/"), "s3://b/.well-known/openid-federation");
+  assert.equal(
+    s3Uri({ bucket: "b", key_prefix: "procivis", key_suffix: ".jwt" }, "https://a.example/ssi/1"),
+    "s3://b/procivis/ssi/1/.well-known/openid-federation.jwt",
+  );
   assert.deepEqual(differences({ iat: 1, metadata: { a: { x: 1 }, b: {} } }, { iat: 2, metadata: { a: { x: 2 } } }), ["metadata.a.x", "metadata.b"]);
 });

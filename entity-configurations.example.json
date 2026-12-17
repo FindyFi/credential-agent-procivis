@@ -1,6 +1,8 @@
 {
   "authority_hints": ["https://trust-anchor.example.com"],
   "bucket": "my-bucket",
+  "key_prefix": "",
+  "key_suffix": "",
   "lifetime_hours": 168,
   "issuers": [
     {

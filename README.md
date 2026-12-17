@@ -95,6 +95,7 @@ After that, run it with `--upload` daily, so that changes in One Core are picked
 - **`key_prefix`** and **`key_suffix`** (default empty) are for servers that map the URL path to a different object key. The object key is `<key_prefix>/<path of the issuer identifier>/.well-known/openid-federation<key_suffix>`. For example, `"procivis"` and `".jwt"` give `procivis/ssi/…/.well-known/openid-federation.jwt`. Write the prefix without slashes at its ends.
 - **`lifetime_hours`** (default 168, a week) is how long an Entity Configuration is valid. Keep it at several times the interval between runs, so that a failed run can be fixed in time.
 - **`signing_did`** sets the DID that signs the credentials. Without it, the command uses the DID that signs the `signed_metadata` of the authorization server metadata. Before the first upload, check that it is the one in the `kid` of an issued credential.
+- **`trust_marks`** lists the issuer's Trust Marks, as `{ "trust_mark_type": "...", "trust_mark": "<JWT>" }`. The command checks that each is about the issuer and hasn't expired, but not its signature. It refuses to upload if Trust Marks that are served now would be removed; use `--remove-trust-marks` to remove them on purpose.
 - **AWS permissions:** `s3:PutObject` on the issuers' `/.well-known/openid-federation` objects (with the `key_prefix` and `key_suffix`, if set) is enough.
 
 ### Replacing a federation key

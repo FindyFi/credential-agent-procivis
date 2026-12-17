@@ -166,6 +166,35 @@ test("rolls the key over without breaking the Trust Chain", async () => {
   assert.ok(verifyJwt(uploads[1][1], publicJwk(newKey)));
 });
 
+test("publishes Trust Marks, and doesn't remove them by accident", async () => {
+  const type = "https://ta.example/marks/member";
+  const mark = (claims = {}) => ({ trust_mark_type: type, trust_mark: jwtOf({ iss: TA, sub: ID, trust_mark_type: type, iat: 1, ...claims }, taKey) });
+  const good = mark();
+  writeConfig({}, { trust_marks: [good] });
+  assert.equal(await start({ upload: true }), true, output.join("\n"));
+  assert.deepEqual(payloadOf(uploads[0][1]).trust_marks, [good]);
+
+  writeConfig();
+  assert.equal(await start({ upload: true }), false);
+  assert.match(output.at(-1), /FAILED: Trust Marks that are served now would be removed: https:\/\/ta\.example\/marks\/member/);
+  assert.equal(uploads.length, 1);
+  assert.equal(await start({ upload: true, removeTrustMarks: true }), true, output.join("\n"));
+  assert.ok(!("trust_marks" in payloadOf(uploads[1][1])));
+
+  // An empty list has nothing to lose, and older drafts use id for the type
+  web.set(SERVED, jwtOf({ trust_marks: [] }, readKey()));
+  assert.equal(await start({ upload: true }), true, output.join("\n"));
+  web.set(SERVED, jwtOf({ trust_marks: [{ id: type, trust_mark: "x" }] }, readKey()));
+  assert.equal(await start({ upload: true }), false);
+
+  for (const [claims, message] of [[{ sub: TA }, /is about/], [{ exp: 2 }, /has expired/], [{ trust_mark_type: "else" }, /the type else inside/]]) {
+    writeConfig({}, { trust_marks: [mark(claims)] });
+    assert.equal(await start({ upload: true }), false);
+    assert.match(output.filter((line) => line.includes("FAILED")).at(-1), message);
+  }
+  assert.equal(uploads.length, 3);
+});
+
 test("refuses issuer data it can't trust", async () => {
   const server = web.get("https://core.example/.well-known/oauth-authorization-server/ssi/issuer/1");
   const good = server.signed_metadata;
@@ -203,6 +232,8 @@ test("checks the configuration", async () => {
   }
   writeConfig({}, { next_key_file: "keys/issuer.json" });
   await assert.rejects(start(), /same key_file/);
+  writeConfig({}, { trust_marks: [{}] });
+  await assert.rejects(start(), /trust_marks/);
   writeConfig({}, { federation_entity: {} });
   await assert.rejects(start(), /display_name/);
 });

@@ -7,6 +7,8 @@
 //   publish-entity-configurations config.json --create-keys   creates the missing federation keys
 //   publish-entity-configurations config.json --upload        uploads the new Entity Configurations
 //
+// --remove-trust-marks allows an upload that removes Trust Marks that are served now.
+//
 // Uses only public data of the issuers, so it needs no access to the One Core API.
 
 import { execFile } from "node:child_process";
@@ -161,6 +163,7 @@ export async function buildEntityConfiguration(issuer, { authority_hints, lifeti
     jwks: { keys: [jwk, nextJwk].filter(Boolean).map(publicJwk) },
     authority_hints,
     metadata,
+    ...(issuer.trust_marks?.length && { trust_marks: issuer.trust_marks }),
   };
   const jwt = signEntityConfiguration(payload, jwk);
   if (!verifyJwt(jwt, publicJwk(jwk))) {
@@ -183,6 +186,29 @@ export async function statementKeys(superior, identifier) {
 }
 
 const includesKey = (keys, jwk) => keys.some((key) => key.kid === jwk.kid && sameKey(key, jwk));
+
+// Throws if a Trust Mark in the configuration is not a current one about the issuer. Its issuer's
+// signature is not checked.
+function checkTrustMarks({ identifier, trust_marks = [] }) {
+  for (const { trust_mark_type, trust_mark } of trust_marks) {
+    let payload;
+    try {
+      payload = payloadOf(trust_mark);
+    } catch {
+      throw new Error(`the Trust Mark ${trust_mark_type} is not a JWT`);
+    }
+    if (payload.trust_mark_type !== trust_mark_type) throw new Error(`the Trust Mark ${trust_mark_type} has the type ${payload.trust_mark_type} inside`);
+    if (payload.sub !== identifier) throw new Error(`the Trust Mark ${trust_mark_type} is about ${payload.sub}`);
+    if (payload.exp !== undefined && payload.exp <= Date.now() / 1000) throw new Error(`the Trust Mark ${trust_mark_type} has expired`);
+  }
+}
+
+// Types of the Trust Marks that are in the served payload but not in the new one. Older drafts call the type id.
+export function removedTrustMarks(before, after) {
+  const typesOf = ({ trust_marks }) => (trust_marks || []).map((mark) => mark.trust_mark_type ?? mark.id);
+  const kept = new Set(typesOf(after));
+  return [...new Set(typesOf(before))].filter((type) => !kept.has(type));
+}
 
 // Names of what differs between two payloads, down to the metadata parameters. iat and exp always do.
 export function differences(before, after) {
@@ -230,16 +256,19 @@ function checkConfig(config) {
   if (typeof key_prefix !== "string" || /^\/|\/$/.test(key_prefix)) throw new Error("key_prefix must be a string that doesn't start or end with a slash");
   if (typeof key_suffix !== "string") throw new Error("key_suffix must be a string");
   if (!(lifetime_hours > 0)) throw new Error("lifetime_hours must be a positive number");
-  for (const { identifier, key_file, next_key_file, federation_entity } of issuers) {
+  for (const { identifier, key_file, next_key_file, federation_entity, trust_marks = [] } of issuers) {
     if (!URL.canParse(identifier) || new URL(identifier).protocol !== "https:") throw new Error(`identifier must be an https URL: ${identifier}`);
     if (!key_file) throw new Error(`${identifier} needs a key_file`);
     if (next_key_file === key_file) throw new Error(`${identifier} has the same key_file and next_key_file`);
     if (!federation_entity?.display_name) throw new Error(`${identifier} needs a federation_entity with a display_name`);
+    if (!Array.isArray(trust_marks) || !trust_marks.every((mark) => mark?.trust_mark_type && typeof mark.trust_mark === "string")) {
+      throw new Error(`trust_marks of ${identifier} must list objects with a trust_mark_type and a trust_mark`);
+    }
   }
 }
 
 // Returns whether everything succeeded. One failing issuer doesn't stop the others.
-export async function run(configFile, { createKeys = false, upload = false, uploader = uploadToS3, log = console.log } = {}) {
+export async function run(configFile, { createKeys = false, upload = false, removeTrustMarks = false, uploader = uploadToS3, log = console.log } = {}) {
   const config = JSON.parse(readFileSync(configFile, "utf8"));
   checkConfig(config);
   if (upload && !config.bucket) throw new Error("bucket is needed for uploading");
@@ -264,6 +293,7 @@ export async function run(configFile, { createKeys = false, upload = false, uplo
         continue;
       }
 
+      checkTrustMarks(issuer);
       const jwt = await buildEntityConfiguration(issuer, config, jwk, nextJwk);
       const url = identifier.replace(/\/$/, "") + WELL_KNOWN;
       const served = await get(url);
@@ -284,6 +314,10 @@ export async function run(configFile, { createKeys = false, upload = false, uplo
       if (missing.length) {
         throw new Error(`not in the statement of ${missing.join(", ")}: key ${jwk.kid}. Add it there first, or the Trust Chain breaks`);
       }
+      const removed = served ? removedTrustMarks(payloadOf(served), payloadOf(jwt)) : [];
+      if (removed.length && !removeTrustMarks) {
+        throw new Error(`Trust Marks that are served now would be removed: ${removed.join(", ")}. Add them to trust_marks, or use --remove-trust-marks`);
+      }
       if (!upload) continue;
       const uri = s3Uri(config, identifier);
       await uploader(uri, jwt);
@@ -300,14 +334,15 @@ export async function run(configFile, { createKeys = false, upload = false, uplo
 
 // realpath: npm runs the command through a link in node_modules/.bin
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const usage = "Usage: publish-entity-configurations <config.json> [--create-keys | --upload]";
+  const usage = "Usage: publish-entity-configurations <config.json> [--create-keys | --upload] [--remove-trust-marks]";
   try {
     const { values, positionals } = parseArgs({
       allowPositionals: true,
-      options: { "create-keys": { type: "boolean" }, upload: { type: "boolean" } },
+      options: { "create-keys": { type: "boolean" }, upload: { type: "boolean" }, "remove-trust-marks": { type: "boolean" } },
     });
     if (positionals.length !== 1 || (values["create-keys"] && values.upload)) throw new Error(usage);
-    if (!await run(positionals[0], { createKeys: values["create-keys"], upload: values.upload })) process.exitCode = 1;
+    const options = { createKeys: values["create-keys"], upload: values.upload, removeTrustMarks: values["remove-trust-marks"] };
+    if (!await run(positionals[0], options)) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);
     process.exitCode = 2;
